@@ -214,6 +214,12 @@ def step_setup(ref_path, tmp, seed):
     sets = []
     for _ in range(CORRECT_TRIALS + TIMING_SETS):
         sets.append([x.cpu() if isinstance(x, torch.Tensor) else x for x in ref.get_inputs()])
+    # Timing refills fixed buffers in place, so every set must have the same tensor shapes and
+    # the same non-tensor values.
+    def sig(s):
+        return [("T", tuple(x.shape), x.dtype) if isinstance(x, torch.Tensor) else ("V", repr(x)) for x in s]
+    if any(sig(s) != sig(sets[0]) for s in sets[1:]):
+        raise ValueError("get_inputs() must return the same shapes and non-tensor values on every call")
     torch.save(sets, os.path.join(tmp, "inputs.pt"))
 
 
@@ -338,7 +344,9 @@ def child_main(step, args):
 
 
 def run_step(step, args, out_json):
-    """Run one grading step in its own process group, and kill anything it leaves behind."""
+    """Run one grading step in its own process group, and kill that group when it ends.
+
+    A process the step moves to a new session (setsid) escapes the kill; README covers this."""
     p = subprocess.Popen([sys.executable, os.path.abspath(__file__), "_" + step, *args, out_json],
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
     try:
@@ -400,8 +408,8 @@ def grade(task, sol):
     seed = int.from_bytes(os.urandom(4), "little") & 0x7FFFFFFF
     res = dict(task=task, solution=os.path.abspath(sol), reference_sha256=sha256(ref_path),
                solution_sha256=sha256(sol), seed=seed, correct=False, reward=0.0)
-    # The setup data and the solution's outputs live in folders the solution is never told about;
-    # the result JSON of each step goes to the parent's own folder and is read right after the
+    # tmp holds only what the solution is given anyway (inputs and weights); the reference
+    # outputs are never written to disk. Each step's result JSON is read right after the
     # step's process group is killed.
     tmp, out_dir, ctl = tempfile.mkdtemp(prefix="kgym-"), tempfile.mkdtemp(prefix="kgym-"), tempfile.mkdtemp(prefix="kgym-")
     log = ""

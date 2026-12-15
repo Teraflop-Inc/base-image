@@ -76,7 +76,10 @@ runs at a time per box; a second waits for the first.
 The checks above stop the common shortcuts: cached outputs, constant outputs, work on a side
 stream, and reading the reference answer. They do not make the grader safe against an agent set
 on cheating. The solution's own timing is measured inside the solution's process, which its code
-controls, and `results.jsonl` is a file the agent can write. For RL training, run each grade in
+controls; a process the solution starts in a new session (`setsid`) outlives its step and
+could slow the baselines or rewrite files; and `results.jsonl` is a file the agent can write.
+A grade where `torch.compile` of the reference fails ends at stage `baseline` with reward 0
+even when the solution is correct: treat that as a grader error, not a score. For RL training, run each grade in
 a sandbox the policy cannot reach, take the reward from the grade process you started, and
 review any result with the 10x warning.
 
@@ -84,7 +87,7 @@ review any result with the 10x warning.
 
 - The same file graded twice gave rewards of 1.28 and 1.37 on an RTX 4090. Grade a small win
   several times before trusting it.
-- The host-clock time includes 8 to 9 microseconds of launch and synchronize overhead on
+- The host-clock time includes 8 to 15 microseconds (in our runs) of launch and synchronize overhead on
   every run, so speedups on very short kernels are understated.
 - Results record the torch and Triton versions, and they differ by host. The image's automatic
   tag follows the host's CUDA driver: in our tests `vastai/pytorch:cuda-12.9.2-auto` had torch
