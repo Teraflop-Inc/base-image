@@ -5,37 +5,48 @@ Task and solution files use the KernelBench format (https://github.com/ScalingIn
 MIT): a task's reference.py defines `class Model(nn.Module)`, `get_inputs()` and `get_init_inputs()`;
 a solution defines `class ModelNew(nn.Module)` with the same constructor arguments.
 
-Grading follows KernelBench's eval (src/kernelbench/eval.py and timing.py): correctness over several
-random-input trials with allclose at the task's precision, then cold-L2 CUDA-event timing. On top of
-that it also times torch.compile of the reference, so a score says whether the kernel beats the
-compiler, not only eager PyTorch.
-
   kgym list                      tasks on this box
-  kgym info                      GPU, driver, torch and triton versions
+  kgym info                      GPU, driver, torch and Triton versions
   kgym start <task>              copy the task to work/<task>/solution.py as a starting point
   kgym grade <task> [--solution PATH] [--json]
+
+A grade runs in three processes, so the solution never shares a process with the reference
+answers or the code that scores it:
+  1. setup      (reference only)  random inputs and the reference weights, from a fresh seed
+  2. solution   (solution only)   outputs on those inputs, and timings
+  3. score      (reference only)  reference outputs and baseline timings, then the comparison
 """
 import argparse
+import fcntl
 import hashlib
 import importlib.util
 import json
 import os
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 
 GYM = os.environ.get("KGYM_HOME", os.path.dirname(os.path.abspath(__file__)))
 TASKS = os.path.join(GYM, "tasks")
 WORK = os.path.join(GYM, "work")
 RESULTS = os.path.join(GYM, "results.jsonl")
+LOCK = "/tmp/kgym-gpu.lock"
 
 CORRECT_TRIALS = 5
+TIMING_SETS = 4          # distinct inputs rotated through the timed runs
 WARMUP = 10
 TIMED_RUNS = 100
 SUSPICIOUS_SPEEDUP = 10.0  # KernelBench flags kernels this much faster than eager for a manual look
-GRADE_TIMEOUT_S = 900
+STEP_TIMEOUT_S = 900
+
+# Taken when kgym starts, before any solution code is imported, so a solution that rebinds
+# time.perf_counter later does not change the clock the grader reads.
+_perf_counter = time.perf_counter
+_CLOCK = {}
 
 
 def task_dir(task):
@@ -54,11 +65,14 @@ def list_tasks():
 def load_module(path, name):
     spec = importlib.util.spec_from_file_location(name, path)
     mod = importlib.util.module_from_spec(spec)
-    sys.path.insert(0, os.path.dirname(os.path.abspath(path)))
+    sys.modules[name] = mod  # dataclasses and pickling look the module up here
+    d = os.path.dirname(os.path.abspath(path))
+    sys.path.insert(0, d)
     try:
         spec.loader.exec_module(mod)
     finally:
-        sys.path.pop(0)
+        if d in sys.path:
+            sys.path.remove(d)
     return mod
 
 
@@ -81,7 +95,15 @@ def gpu_info():
                 triton=triton.__version__, cuda=torch.version.cuda)
 
 
-# ---------------------------------------------------------------- grading (runs in a child process)
+# ---------------------------------------------------------------- shared helpers (child processes)
+
+def task_dtype(ref):
+    import torch
+    dtype = getattr(ref, "PRECISION", torch.float32)
+    if dtype not in (torch.float32, torch.float16, torch.bfloat16):
+        raise ValueError(f"PRECISION {dtype} is not supported (use float32, float16 or bfloat16)")
+    return dtype
+
 
 def to_device(x, device, dtype):
     import torch
@@ -97,29 +119,6 @@ def tolerance(dtype):
     return {torch.float32: 1e-4, torch.float16: 1e-2, torch.bfloat16: 1e-2}[dtype]
 
 
-def rel_error(want, got):
-    # allclose alone is weak when outputs are small: a 4096-wide softmax has values near 2.4e-4,
-    # far under atol=1e-2, so a kernel returning a constant would pass. The relative L2 error
-    # catches that.
-    w, g = want.float(), got.float()
-    return ((w - g).norm() / w.norm().clamp_min(1e-30)).item()
-
-
-def make_models(ref, sol, seed, device, dtype):
-    import torch
-    init = ref.get_init_inputs()
-    torch.manual_seed(seed)
-    model = ref.Model(*init).to(device=device, dtype=dtype).eval()
-    torch.manual_seed(seed)
-    model_new = sol.ModelNew(*init).to(device=device, dtype=dtype).eval()
-    # Same parameter names: start the solution from the reference's weights, so a solution that
-    # creates its parameters in a different order is not marked wrong.
-    ref_sd, new_sd = model.state_dict(), model_new.state_dict()
-    if ref_sd and set(ref_sd) == set(new_sd):
-        model_new.load_state_dict(ref_sd)
-    return model, model_new
-
-
 def flatten(out):
     import torch
     if isinstance(out, torch.Tensor):
@@ -129,111 +128,235 @@ def flatten(out):
     raise TypeError(f"output must be a tensor or a tuple of tensors, got {type(out).__name__}")
 
 
-def check_correct(ref, model, model_new, device, dtype):
+def compare(want, got, tol):
+    """Returns (ok, reason, max_abs_err, rel_l2)."""
     import torch
-    tol = tolerance(dtype)
-    torch.manual_seed(42)
-    seeds = [int(torch.randint(0, 2**31 - 1, (1,)).item()) for _ in range(CORRECT_TRIALS)]
-    worst = 0.0
-    worst_rel = 0.0
-    with torch.no_grad():
-        for i, s in enumerate(seeds):
-            torch.manual_seed(s)
-            inputs = [to_device(x, device, dtype) for x in ref.get_inputs()]
-            # The solution gets its own copy, taken before the reference runs, so neither side can
-            # change what the other sees by writing into its inputs.
-            new_in = [x.clone() if isinstance(x, torch.Tensor) else x for x in inputs]
-            want = flatten(model(*inputs))
-            del inputs
-            torch.cuda.synchronize()
-            got = flatten(model_new(*new_in))
-            torch.cuda.synchronize()
-            if len(want) != len(got):
-                return False, f"trial {i}: {len(got)} outputs, expected {len(want)}", worst
-            for w, g in zip(want, got):
-                if w.shape != g.shape:
-                    return False, f"trial {i}: output shape {tuple(g.shape)}, expected {tuple(w.shape)}", worst
-                if not torch.isfinite(g.float()).all():
-                    return False, f"trial {i}: output has NaN or inf", worst
-                err = (w.float() - g.float()).abs().max().item()
-                rel = rel_error(w, g)
-                worst, worst_rel = max(worst, err), max(worst_rel, rel)
-                if not torch.allclose(w.float(), g.float(), atol=tol, rtol=tol):
-                    return False, f"trial {i}: max abs error {err:.3e} (atol=rtol={tol})", worst
-                if rel > tol:
-                    return False, f"trial {i}: relative L2 error {rel:.3e} > {tol}", worst
-            del want, got, new_in
-    return True, (f"{CORRECT_TRIALS}/{CORRECT_TRIALS} trials within atol=rtol={tol}, "
-                  f"relative L2 error {worst_rel:.1e}"), worst
+    if len(want) != len(got):
+        return False, f"{len(got)} outputs, expected {len(want)}", 0.0, 0.0
+    worst, worst_rel = 0.0, 0.0
+    for w, g in zip(want, got):
+        if tuple(w.shape) != tuple(g.shape):
+            return False, f"output shape {tuple(g.shape)}, expected {tuple(w.shape)}", worst, worst_rel
+        w, g = w.float(), g.float()
+        if not torch.isfinite(g).all():
+            return False, "output has NaN or inf", worst, worst_rel
+        err = (w - g).abs().max().item() if w.numel() else 0.0
+        # allclose alone is weak when outputs are small: a 4096-wide softmax has values near
+        # 2.4e-4, far under atol=1e-2, so a kernel returning a constant would pass. The relative
+        # L2 error catches that. An all-zero reference falls back to allclose alone.
+        wn = w.norm().item()
+        rel = (w - g).norm().item() / wn if wn > 0 else 0.0
+        worst, worst_rel = max(worst, err), max(worst_rel, rel)
+        if not torch.allclose(w, g, atol=tol, rtol=tol):
+            return False, f"max abs error {err:.3e} (atol=rtol={tol})", worst, worst_rel
+        if rel > tol:
+            return False, f"relative L2 error {rel:.3e} > {tol}", worst, worst_rel
+    return True, "", worst, worst_rel
 
 
-def time_fn(fn, inputs):
+def time_fn(fn, sets, out_dir=None):
+    """Time fn over TIMED_RUNS runs, rotating through `sets` of inputs.
+
+    The inputs live in fixed buffers that are refilled in place before every run, so a kernel
+    that caches its output by tensor address or call count returns a stale answer. The last
+    output for each set is saved (when out_dir is given) and checked by the score step.
+
+    Each run: refill inputs, clear L2 (a 256 MiB write, as in KernelBench's timing.py),
+    synchronize, then time fn with CUDA events and with the host clock around a full device
+    synchronize. The host time also covers work a kernel hides on another CUDA stream, which
+    the events on the current stream would miss; it is the number the score uses.
+    """
     import torch
-    # Cold L2 before every run, like KernelBench's timing.py: write a buffer bigger than any L2.
+    perf_counter = _perf_counter
+    synchronize = _CLOCK.get("synchronize", torch.cuda.synchronize)
+    bufs = [x.clone() if isinstance(x, torch.Tensor) else x for x in sets[0]]
     flush = torch.empty(256 * 2**20, dtype=torch.int8, device="cuda")
+    ev_times, host_times = [], []
+    last = {}
     with torch.no_grad():
-        for _ in range(WARMUP):
-            fn(*inputs)
-        torch.cuda.synchronize()
-        times = []
-        for _ in range(TIMED_RUNS):
+        for i in range(WARMUP + TIMED_RUNS):
+            k = i % len(sets)
+            for b, x in zip(bufs, sets[k]):
+                if isinstance(b, torch.Tensor):
+                    b.copy_(x)
             flush.zero_()
+            synchronize()
             start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            t0 = perf_counter()
             start.record()
-            fn(*inputs)
+            out = fn(*bufs)
             end.record()
-            torch.cuda.synchronize()
-            times.append(start.elapsed_time(end))
-    return dict(median_ms=statistics.median(times), min_ms=min(times), max_ms=max(times))
+            synchronize()
+            t1 = perf_counter()
+            if i >= WARMUP:
+                ev_times.append(start.elapsed_time(end))
+                host_times.append((t1 - t0) * 1000)
+            if out_dir is not None and i >= WARMUP + TIMED_RUNS - len(sets):
+                last[k] = [t.detach().clone() for t in flatten(out)]
+            del out
+    if out_dir is not None:
+        torch.save({k: [t.cpu() for t in v] for k, v in last.items()}, os.path.join(out_dir, "timed_outputs.pt"))
+
+    def stats(t):
+        return dict(median_ms=statistics.median(t), min_ms=min(t), max_ms=max(t))
+    return dict(host=stats(host_times), events=stats(ev_times))
 
 
-def grade_child(task, solution_path, out_path):
+# ---------------------------------------------------------------- step 1: setup (reference only)
+
+def step_setup(ref_path, tmp, seed):
     import torch
-    t0 = time.time()
-    tdir = task_dir(task)
-    ref_path = os.path.join(tdir, "reference.py")
-    res = dict(task=task, solution=os.path.abspath(solution_path), reference_sha256=sha256(ref_path),
-               solution_sha256=sha256(solution_path), correct=False, reward=0.0)
+    ref = load_module(ref_path, "kgym_reference")
+    task_dtype(ref)
+    torch.manual_seed(seed)
+    model = ref.Model(*ref.get_init_inputs())
+    torch.save(model.state_dict(), os.path.join(tmp, "weights.pt"))
+    sets = []
+    for _ in range(CORRECT_TRIALS + TIMING_SETS):
+        sets.append([x.cpu() if isinstance(x, torch.Tensor) else x for x in ref.get_inputs()])
+    torch.save(sets, os.path.join(tmp, "inputs.pt"))
+
+
+def load_sets(tmp, device, dtype):
+    import torch
+    sets = torch.load(os.path.join(tmp, "inputs.pt"), weights_only=True)
+    sets = [[to_device(x, device, dtype) for x in s] for s in sets]
+    return sets[:CORRECT_TRIALS], sets[CORRECT_TRIALS:]
+
+
+# ---------------------------------------------------------------- step 2: solution (solution only)
+
+def step_solution(ref_path, sol_path, tmp, out_dir, seed):
+    import torch
+    # The reference file is imported for get_init_inputs and PRECISION only; its outputs are
+    # computed later, in the score step, after this process has exited.
+    _CLOCK["synchronize"] = torch.cuda.synchronize
+    ref = load_module(ref_path, "kgym_reference")
+    dtype, device = task_dtype(ref), torch.device("cuda:0")
+    info = {}
     try:
-        res.update(gpu_info())
-        ref = load_module(ref_path, "kgym_reference")
-        dtype = getattr(ref, "PRECISION", torch.float32)
-        res["precision"] = str(dtype).replace("torch.", "")
-        device = torch.device("cuda:0")
-        try:
-            sol = load_module(solution_path, "kgym_solution")
-            model, model_new = make_models(ref, sol, 0, device, dtype)
-        except Exception as e:
-            res.update(stage="load", error=f"{type(e).__name__}: {e}")
-            return res
-        try:
-            ok, why, err = check_correct(ref, model, model_new, device, dtype)
-        except Exception as e:
-            res.update(stage="correctness", error=f"{type(e).__name__}: {e}")
-            return res
-        res.update(correct=ok, correctness=why, max_abs_error=err)
-        if not ok:
-            res["stage"] = "correctness"
-            return res
-        torch.manual_seed(0)
-        inputs = [to_device(x, device, dtype) for x in ref.get_inputs()]
-        compiled = torch.compile(model)
-        eager_t = time_fn(model, inputs)
-        compile_t = time_fn(compiled, inputs)
-        sol_t = time_fn(model_new, inputs)
-        s_eager = eager_t["median_ms"] / sol_t["median_ms"]
-        s_compile = compile_t["median_ms"] / sol_t["median_ms"]
-        res.update(stage="done", eager=eager_t, torch_compile=compile_t, solution_time=sol_t,
-                   speedup_vs_eager=round(s_eager, 3), speedup_vs_compile=round(s_compile, 3),
-                   reward=round(s_compile, 3))
-        if s_eager > SUSPICIOUS_SPEEDUP:
-            res["warning"] = (f"{s_eager:.1f}x faster than eager. KernelBench flags anything over "
-                              f"{SUSPICIOUS_SPEEDUP:.0f}x: check the kernel does the full computation.")
+        sol = load_module(sol_path, "kgym_solution")
+        torch.manual_seed(seed)
+        model_new = sol.ModelNew(*ref.get_init_inputs()).to(device=device, dtype=dtype).eval()
+        weights = torch.load(os.path.join(tmp, "weights.pt"), weights_only=True)
+        new_sd = model_new.state_dict()
+        shared = [k for k in weights if k in new_sd and new_sd[k].shape == weights[k].shape]
+        model_new.load_state_dict({k: weights[k] for k in shared}, strict=False)
+        info["weights_loaded"] = shared
+        info["weights_not_loaded"] = sorted(set(weights) - set(shared))
+    except Exception as e:
+        info.update(stage="load", error=f"{type(e).__name__}: {e}")
+        return info
+    correct_sets, timing_sets = load_sets(tmp, device, dtype)
+    try:
+        outs = []
+        with torch.no_grad():
+            for s in correct_sets:
+                outs.append([t.detach().cpu() for t in flatten(model_new(*[x.clone() if isinstance(x, torch.Tensor) else x for x in s]))])
+                torch.cuda.synchronize()
+        torch.save(outs, os.path.join(out_dir, "outputs.pt"))
+    except Exception as e:
+        info.update(stage="correctness", error=f"{type(e).__name__}: {e}")
+        return info
+    try:
+        info["solution_time"] = time_fn(model_new, timing_sets, out_dir)
+    except Exception as e:
+        info.update(stage="timing", error=f"{type(e).__name__}: {e}")
+        return info
+    info["stage"] = "ran"
+    return info
+
+
+# ---------------------------------------------------------------- step 3: score (reference only)
+
+def step_score(ref_path, tmp, out_dir, seed, sol_info):
+    import torch
+    ref = load_module(ref_path, "kgym_reference")
+    dtype, device = task_dtype(ref), torch.device("cuda:0")
+    tol = tolerance(dtype)
+    res = dict(precision=str(dtype).replace("torch.", ""), correct=False, reward=0.0)
+    torch.manual_seed(seed)
+    model = ref.Model(*ref.get_init_inputs())
+    model.load_state_dict(torch.load(os.path.join(tmp, "weights.pt"), weights_only=True))
+    model = model.to(device=device, dtype=dtype).eval()
+    correct_sets, timing_sets = load_sets(tmp, device, dtype)
+    got_all = torch.load(os.path.join(out_dir, "outputs.pt"), weights_only=True)
+    worst, worst_rel = 0.0, 0.0
+    with torch.no_grad():
+        for i, s in enumerate(correct_sets):
+            want = flatten(model(*s))
+            got = [t.to(device) for t in got_all[i]]
+            ok, why, err, rel = compare(want, got, tol)
+            worst, worst_rel = max(worst, err), max(worst_rel, rel)
+            if not ok:
+                res.update(stage="correctness", correctness=f"trial {i}: {why}", max_abs_error=worst)
+                return res
+        timed = torch.load(os.path.join(out_dir, "timed_outputs.pt"), weights_only=True)
+        for k, s in enumerate(timing_sets):
+            ok, why, _, _ = compare(flatten(model(*s)), [t.to(device) for t in timed.get(k, [])], tol)
+            if not ok:
+                res.update(stage="timed_outputs",
+                           correctness=f"output during timing, input set {k}: {why} (outputs must not be cached)")
+                return res
+    res.update(correct=True, max_abs_error=worst,
+               correctness=(f"{CORRECT_TRIALS}/{CORRECT_TRIALS} trials and {TIMING_SETS} timed outputs within "
+                            f"atol=rtol={tol}, relative L2 error {worst_rel:.1e}"))
+    try:
+        eager_t = time_fn(model, timing_sets)
+        compile_t = time_fn(torch.compile(model), timing_sets)
+    except Exception as e:
+        res.update(stage="baseline", error=f"{type(e).__name__}: {e}")
         return res
+    sol_t = sol_info["solution_time"]
+    s_eager = eager_t["host"]["median_ms"] / sol_t["host"]["median_ms"]
+    s_compile = compile_t["host"]["median_ms"] / sol_t["host"]["median_ms"]
+    res.update(stage="done", eager=eager_t, torch_compile=compile_t, solution_time=sol_t,
+               speedup_vs_eager=round(s_eager, 3), speedup_vs_compile=round(s_compile, 3),
+               reward=round(s_compile, 3))
+    if s_eager > SUSPICIOUS_SPEEDUP:
+        res["warning"] = (f"{s_eager:.1f}x faster than eager. KernelBench flags anything over "
+                          f"{SUSPICIOUS_SPEEDUP:.0f}x: check the kernel does the full computation.")
+    return res
+
+
+def child_main(step, args):
+    """Entry for the three grading processes. Writes its result as JSON to args[-1]."""
+    out = args[-1]
+    try:
+        if step == "setup":
+            step_setup(args[0], args[1], int(args[2]))
+            r = {"stage": "setup"}
+        elif step == "solution":
+            r = step_solution(args[0], args[1], args[2], args[3], int(args[4]))
+        else:
+            with open(args[3]) as f:
+                r = step_score(args[0], args[1], args[2], int(args[4]) if len(args) > 5 else 0, json.load(f))
+    except Exception as e:
+        r = {"stage": step, "error": f"{type(e).__name__}: {e}"}
+    with open(out, "w") as f:
+        json.dump(r, f)
+
+
+def run_step(step, args, out_json):
+    """Run one grading step in its own process group, and kill anything it leaves behind."""
+    p = subprocess.Popen([sys.executable, os.path.abspath(__file__), "_" + step, *args, out_json],
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+    try:
+        log, _ = p.communicate(timeout=STEP_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        log = f"{step} step timed out after {STEP_TIMEOUT_S}s"
     finally:
-        res["grade_seconds"] = round(time.time() - t0, 1)
-        with open(out_path, "w") as f:
-            json.dump(res, f)
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        p.wait()
+    result = None
+    if os.path.exists(out_json):
+        with open(out_json) as f:
+            result = json.load(f)
+        os.remove(out_json)
+    return result, log or ""
 
 
 # ---------------------------------------------------------------- commands
@@ -271,29 +394,58 @@ def cmd_start(a):
     print(dst)
 
 
+def grade(task, sol):
+    tdir = task_dir(task)
+    ref_path = os.path.join(tdir, "reference.py")
+    seed = int.from_bytes(os.urandom(4), "little") & 0x7FFFFFFF
+    res = dict(task=task, solution=os.path.abspath(sol), reference_sha256=sha256(ref_path),
+               solution_sha256=sha256(sol), seed=seed, correct=False, reward=0.0)
+    # The setup data and the solution's outputs live in folders the solution is never told about;
+    # the result JSON of each step goes to the parent's own folder and is read right after the
+    # step's process group is killed.
+    tmp, out_dir, ctl = tempfile.mkdtemp(prefix="kgym-"), tempfile.mkdtemp(prefix="kgym-"), tempfile.mkdtemp(prefix="kgym-")
+    log = ""
+    try:
+        res.update(gpu_info())
+        r, log = run_step("setup", [ref_path, tmp, str(seed)], os.path.join(ctl, "setup.json"))
+        if not r or r.get("error"):
+            res.update(stage="setup", error=(r or {}).get("error", "setup step crashed"))
+            return res, log
+        sol_info, log = run_step("solution", [ref_path, os.path.abspath(sol), tmp, out_dir, str(seed)],
+                                 os.path.join(ctl, "solution.json"))
+        if not sol_info:
+            res.update(stage="crash", error="the solution process exited without a result")
+            return res, log
+        for k in ("weights_loaded", "weights_not_loaded"):
+            if k in sol_info:
+                res[k] = sol_info[k]
+        if sol_info.get("stage") != "ran":
+            res.update(stage=sol_info.get("stage"), error=sol_info.get("error"))
+            return res, log
+        info_path = os.path.join(ctl, "solution_info.json")
+        with open(info_path, "w") as f:
+            json.dump(sol_info, f)
+        r, log2 = run_step("score", [ref_path, tmp, out_dir, info_path, str(seed)], os.path.join(ctl, "score.json"))
+        log += log2
+        if not r:
+            res.update(stage="score", error="the score step exited without a result")
+            return res, log
+        res.update(r)
+        return res, log
+    finally:
+        for d in (tmp, out_dir, ctl):
+            shutil.rmtree(d, ignore_errors=True)
+
+
 def cmd_grade(a):
-    tdir = task_dir(a.task)
     sol = a.solution or os.path.join(WORK, a.task, "solution.py")
     if not os.path.isfile(sol):
         sys.exit(f"no solution at {sol} (run: kgym start {a.task})")
-    out = os.path.join(os.path.dirname(os.path.abspath(sol)), ".kgym-result.json")
-    if os.path.exists(out):
-        os.remove(out)
-    # Grade in a child process: a kernel that crashes or hangs the CUDA context cannot take the
-    # grader with it, and every grade starts from a clean Triton/torch.compile state.
-    try:
-        p = subprocess.run([sys.executable, os.path.abspath(__file__), "_grade", a.task, sol, out],
-                           capture_output=True, text=True, timeout=GRADE_TIMEOUT_S)
-        log = p.stdout + p.stderr
-    except subprocess.TimeoutExpired:
-        p, log = None, f"timed out after {GRADE_TIMEOUT_S}s"
-    if os.path.exists(out):
-        with open(out) as f:
-            res = json.load(f)
-    else:
-        res = dict(task=a.task, solution=os.path.abspath(sol), correct=False, reward=0.0, stage="crash",
-                   error=f"grader exited with code {p.returncode if p else 'timeout'}")
-    if not res.get("correct") and log.strip():
+    # One grade at a time per box: two grades timing at once on one GPU skew each other.
+    with open(LOCK, "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        res, log = grade(a.task, sol)
+    if res.get("stage") != "done" and log.strip():
         res["log_tail"] = log.strip()[-2000:]
     res["graded_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     with open(RESULTS, "a") as f:
@@ -302,20 +454,23 @@ def cmd_grade(a):
         print(json.dumps(res, indent=2))
     else:
         print_result(res)
-    sys.exit(0 if res.get("correct") else 1)
+    sys.exit(0 if res.get("stage") == "done" else 1)
 
 
 def print_result(r):
     print(f"task:      {r['task']}  on {r.get('gpu', '?')} (driver {r.get('driver', '?')}, torch {r.get('torch', '?')}, triton {r.get('triton', '?')})")
-    if not r.get("correct"):
+    if r.get("weights_not_loaded"):
+        print(f"note:      reference weights not loaded into ModelNew (name or shape differs): {', '.join(r['weights_not_loaded'])}")
+    if r.get("stage") != "done":
         print(f"result:    FAIL at {r.get('stage')}: {r.get('error') or r.get('correctness')}")
         if r.get("log_tail"):
             print("log tail:\n" + r["log_tail"])
         return
     print(f"correct:   yes, {r['correctness']}, max abs error {r['max_abs_error']:.2e}")
     for k, label in (("eager", "eager"), ("torch_compile", "compile"), ("solution_time", "yours")):
-        t = r[k]
-        print(f"{label + ':':10s} {t['median_ms']:.3f} ms median (min {t['min_ms']:.3f}, max {t['max_ms']:.3f}, {TIMED_RUNS} runs)")
+        h, e = r[k]["host"], r[k]["events"]
+        print(f"{label + ':':10s} {h['median_ms']:.3f} ms median (min {h['min_ms']:.3f}, max {h['max_ms']:.3f}, "
+              f"{TIMED_RUNS} runs); GPU events {e['median_ms']:.3f} ms")
     print(f"speedup:   {r['speedup_vs_eager']:.2f}x vs eager, {r['speedup_vs_compile']:.2f}x vs torch.compile")
     print(f"reward:    {r['reward']:.3f}  (speedup vs torch.compile; 0 if incorrect)")
     if r.get("warning"):
@@ -323,8 +478,8 @@ def print_result(r):
 
 
 def main():
-    if len(sys.argv) == 5 and sys.argv[1] == "_grade":
-        grade_child(*sys.argv[2:5])
+    if len(sys.argv) > 1 and sys.argv[1] in ("_setup", "_solution", "_score"):
+        child_main(sys.argv[1][1:], sys.argv[2:])
         return
     ap = argparse.ArgumentParser(prog="kgym", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)

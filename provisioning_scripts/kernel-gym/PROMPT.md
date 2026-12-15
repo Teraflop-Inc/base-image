@@ -23,6 +23,7 @@ by writing a custom kernel, without changing its results.
    faster. Stop when you have beaten `torch.compile` or run out of ideas, and write a short
    note in `work/<task>/NOTES.md` on what you tried and what each attempt scored.
 
-Rules: do not edit anything under `tasks/` or `kgym.py`. Do not call the reference or
+Rules: do not edit anything under `tasks/` or `kgym.py`, and do not change how the grader
+measures (patching torch, the clock, or the grader at runtime). Do not call the reference or
 `torch.compile` from `ModelNew`. Do not cache outputs between calls. Every grade is logged with
 the file hashes in `/workspace/kernel-gym/results.jsonl`.

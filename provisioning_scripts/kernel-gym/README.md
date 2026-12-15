@@ -30,38 +30,66 @@ Claude Code) and give it `PROMPT.md` with a task name filled in.
 | `fused-elementwise-norm` | scale, GELU, SiLU, LayerNorm, tanh and softmax in a chain | fp16 |
 | `matmul-gelu-softmax` | a 4096 x 4096 linear layer with GELU and softmax after it | fp16 |
 
-The shapes at the top of each `reference.py` come from Qwen3-8B's `config.json`. Change them to
-match the model you serve, or add a task: make `tasks/<name>/reference.py` in the format above.
-Set `PRECISION` in the file for fp16 or bf16; without it the task runs in fp32.
+The first two are ops from every layer of an LLM, with shapes from Qwen3-8B's `config.json`.
+The other two are fusion exercises in the style of KernelBench's level 2. Change the shapes at
+the top of a `reference.py` to match the model you serve, or add a task: make
+`tasks/<name>/reference.py` in the format above. Set `PRECISION` in the file for fp16 or bf16;
+without it the task runs in fp32.
 
 ## How grading works
 
-1. **Isolation.** Each grade runs in a fresh process with a 15 minute limit, so a crashing or
-   hanging kernel only fails its own grade.
-2. **Same weights.** Both models are built from the same seed. If `ModelNew` has the same
-   parameter names as `Model`, it is loaded with the reference's weights.
-3. **Correctness.** 5 trials, each with new random inputs. The solution gets its own copy of the
-   inputs. Every output must match the reference within `allclose` at KernelBench's tolerance
-   (1e-2 for fp16 and bf16, 1e-4 for fp32), with a relative L2 error under the same number, and
-   no NaN or inf. The L2 check is stricter than KernelBench's: a 4096-wide softmax has values
-   near 2.4e-4, so a kernel returning a constant passes `allclose` at 1e-2 and fails the L2 check.
-4. **Timing.** Eager reference, `torch.compile` of the reference, and the solution, each with 10
-   warmup runs and 100 timed runs. CUDA events, and a 256 MiB write before every run to clear
-   the L2 cache, as KernelBench's `timing.py` does. Medians are reported with min and max.
-5. **Score.** `reward` is the speedup over `torch.compile`, and 0 when the output is wrong. A
-   result over 10x faster than eager gets a warning to check by hand, as in KernelBench.
+A grade runs in three processes, so the solution never shares a process with the reference
+answers or the code that scores it:
 
-Every grade is appended to `results.jsonl` with the GPU, driver, versions, timings, and the
-SHA-256 of the reference and solution files. `kgym grade --json` prints the same record, and the
-exit code is 0 only when the solution is correct, so the grader can serve as a reward function
-for an RL environment.
+1. **Setup** (reference only): random inputs from a fresh seed, and the reference weights.
+2. **Solution** (solution only): builds `ModelNew`, loads the reference weights into it (by
+   parameter name and shape; any that do not match are listed), and runs it on the inputs.
+3. **Score** (reference only): computes the reference outputs, compares, and times the baselines.
+
+**Correct** means all of these pass, for 5 trials with different inputs:
+
+- `allclose` at KernelBench's tolerance: 1e-2 for fp16 and bf16, 1e-4 for fp32.
+- Relative L2 error under the same number. This is stricter than KernelBench: a 4096-wide
+  softmax has values near 2.4e-4, so a kernel returning a constant passes `allclose` at 1e-2
+  and fails this check.
+- No NaN or inf, and the same output shapes.
+
+**Timing:** eager reference, `torch.compile` of the reference, and the solution, each with 10
+warmup runs and 100 timed runs. Before every run the inputs are refilled in place from 4
+different input sets, and a 256 MiB write clears the L2 cache, as KernelBench's `timing.py`
+does. The solution's last output for each input set is checked too, so a kernel that caches
+its answer, or skips work after the first calls, fails. Each run is timed on the host clock
+around a full device synchronize, which also counts work hidden on another CUDA stream; the
+GPU-event time is shown next to it.
+
+**Score:** `reward` is the speedup over `torch.compile` (host-clock medians), and 0 when the
+output is wrong. A result over 10x faster than eager gets a warning to check by hand, as in
+KernelBench.
+
+Every grade is appended to `results.jsonl` with the GPU, driver, versions, seed, timings, and
+the SHA-256 of the reference and solution files. `kgym grade <task> --json` prints the same
+record, and the exit code is 0 only when the grade finished with a correct solution. One grade
+runs at a time per box; a second waits for the first.
+
+## Using it as a reward function
+
+The checks above stop the common shortcuts: cached outputs, constant outputs, work on a side
+stream, and reading the reference answer. They do not make the grader safe against an agent set
+on cheating. The solution's own timing is measured inside the solution's process, which its code
+controls, and `results.jsonl` is a file the agent can write. For RL training, run each grade in
+a sandbox the policy cannot reach, take the reward from the grade process you started, and
+review any result with the 10x warning.
 
 ## Reading the numbers
 
-- Differences of a few percent between runs are noise. Grade the same file twice before
-  trusting a small win.
-- The L2 clear makes reads come from GPU memory, but writes can still sit in the L2 cache when
-  the timed run ends. A small memory-bound kernel can then look faster than the card's memory
-  bandwidth allows.
+- The same file graded twice gave rewards of 1.28 and 1.37 on an RTX 4090. Grade a small win
+  several times before trusting it.
+- The host-clock time includes 8 to 9 microseconds of launch and synchronize overhead on
+  every run, so speedups on very short kernels are understated.
+- Results record the torch and Triton versions, and they differ by host. The image's automatic
+  tag follows the host's CUDA driver: in our tests `vastai/pytorch:cuda-12.9.2-auto` had torch
+  2.11.0 and Triton 3.6.0, and `cuda-13.2.1-auto` had torch 2.14.1 and Triton 3.8.0. Compare
+  across GPUs with that in mind.
 - Some KernelBench problems do not fit a 24 GB card: level 1 `19_ReLU` makes a 6 GiB input and
   ran out of memory on an RTX 4090. Shrink the shapes in `get_inputs()` first.
+- If `kgym` is missing after boot, read `/var/log/portal/provisioning.log`.
