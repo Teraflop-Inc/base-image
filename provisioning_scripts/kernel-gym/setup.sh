@@ -8,7 +8,7 @@ set -euo pipefail
 : "${KGYM_SRC:?KGYM_SRC is not set}"
 KGYM_HOME="${WORKSPACE:-/workspace}/kernel-gym"
 
-# The grader and docs are refreshed every boot, so a repinned template reaches a reused volume.
+# The grader and docs are refreshed on every new container, so a repinned template reaches a reused volume.
 # Tasks and examples are never overwritten: the user may have edited them.
 ALWAYS="kgym.py PROMPT.md README.md"
 ONCE="tasks/rmsnorm/reference.py

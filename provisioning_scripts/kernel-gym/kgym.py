@@ -34,7 +34,7 @@ GYM = os.environ.get("KGYM_HOME", os.path.dirname(os.path.abspath(__file__)))
 TASKS = os.path.join(GYM, "tasks")
 WORK = os.path.join(GYM, "work")
 RESULTS = os.path.join(GYM, "results.jsonl")
-LOCK = "/tmp/kgym-gpu.lock"
+LOCK = os.path.join(GYM, ".gpu.lock")  # not /tmp: root and `user` may both grade, and /tmp is sticky
 
 CORRECT_TRIALS = 5
 TIMING_SETS = 4          # distinct inputs rotated through the timed runs
@@ -43,8 +43,10 @@ TIMED_RUNS = 100
 SUSPICIOUS_SPEEDUP = 10.0  # KernelBench flags kernels this much faster than eager for a manual look
 STEP_TIMEOUT_S = 900
 
-# Taken when kgym starts, before any solution code is imported, so a solution that rebinds
-# time.perf_counter later does not change the clock the grader reads.
+SKETCH_COLS = 16          # width of the random projection taken of every timed output
+
+# Taken when kgym starts, before any solution code is imported. This stops a solution that
+# rebinds time.perf_counter; it does not stop one that patches kgym's own module.
 _perf_counter = time.perf_counter
 _CLOCK = {}
 
@@ -154,12 +156,49 @@ def compare(want, got, tol):
     return True, "", worst, worst_rel
 
 
+_PROJ = {}
+
+
+def sketch(tensors):
+    """A random projection of each output, (rows, SKETCH_COLS), small enough to keep for every
+    timed run. Its relative L2 error against the reference's sketch tracks the full output's
+    (Johnson-Lindenstrauss), so a run that skipped its work or returned another run's output
+    shows up. The projection is fixed, so the solution and score steps build the same one."""
+    import torch
+    out = []
+    for t in tensors:
+        m = t.detach().float().reshape(t.shape[0] if t.dim() > 1 else 1, -1)
+        n = m.shape[1]
+        if n not in _PROJ:
+            g = torch.Generator().manual_seed(n)
+            _PROJ[n] = (torch.randn(n, SKETCH_COLS, generator=g) / SKETCH_COLS ** 0.5).to(m.device)
+        out.append((m @ _PROJ[n]).cpu())
+    return out
+
+
+def sketch_mismatch(want, got, tol):
+    """Why a run's sketch is off the reference's, or "" when it matches. The full outputs pass
+    at relative L2 error tol; the sketch gets twice that, for the projection's own spread."""
+    if len(want) != len(got):
+        return f"{len(got)} outputs, expected {len(want)}"
+    for w, g in zip(want, got):
+        if w.shape != g.shape:
+            return "output shape changed between runs"
+        if not g.isfinite().all():
+            return "output has NaN or inf"
+        wn, en = w.norm().item(), (w - g).norm().item()
+        if (en / wn if wn > 0 else en) > 2 * tol:
+            return f"relative L2 error of the output's sketch {en / max(wn, 1e-30):.3e} > {2 * tol}"
+    return ""
+
+
 def time_fn(fn, sets, out_dir=None):
     """Time fn over TIMED_RUNS runs, rotating through `sets` of inputs.
 
     The inputs live in fixed buffers that are refilled in place before every run, so a kernel
-    that caches its output by tensor address or call count returns a stale answer. The last
-    output for each set is saved (when out_dir is given) and checked by the score step.
+    that caches its output by tensor address returns a stale answer. When out_dir is given, the
+    last full output for each set and a sketch of every timed run's output (taken after the
+    clock stops) are saved and checked by the score step, so skipping work on some calls fails.
 
     Each run: refill inputs, clear L2 (a 256 MiB write, as in KernelBench's timing.py),
     synchronize, then time fn with CUDA events and with the host clock around a full device
@@ -172,7 +211,7 @@ def time_fn(fn, sets, out_dir=None):
     bufs = [x.clone() if isinstance(x, torch.Tensor) else x for x in sets[0]]
     flush = torch.empty(256 * 2**20, dtype=torch.int8, device="cuda")
     ev_times, host_times = [], []
-    last = {}
+    last, sketches = {}, []
     with torch.no_grad():
         for i in range(WARMUP + TIMED_RUNS):
             k = i % len(sets)
@@ -191,11 +230,14 @@ def time_fn(fn, sets, out_dir=None):
             if i >= WARMUP:
                 ev_times.append(start.elapsed_time(end))
                 host_times.append((t1 - t0) * 1000)
-            if out_dir is not None and i >= WARMUP + TIMED_RUNS - len(sets):
-                last[k] = [t.detach().clone() for t in flatten(out)]
+            if out_dir is not None and i >= WARMUP:
+                sketches.append(sketch(flatten(out)))
+                if i >= WARMUP + TIMED_RUNS - len(sets):
+                    last[k] = [t.detach().clone() for t in flatten(out)]
             del out
     if out_dir is not None:
         torch.save({k: [t.cpu() for t in v] for k, v in last.items()}, os.path.join(out_dir, "timed_outputs.pt"))
+        torch.save(sketches, os.path.join(out_dir, "timed_sketches.pt"))
 
     def stats(t):
         return dict(median_ms=statistics.median(t), min_ms=min(t), max_ms=max(t))
@@ -298,15 +340,28 @@ def step_score(ref_path, tmp, out_dir, seed, sol_info):
                 res.update(stage="correctness", correctness=f"trial {i}: {why}", max_abs_error=worst)
                 return res
         timed = torch.load(os.path.join(out_dir, "timed_outputs.pt"), weights_only=True)
+        want_sk = []
         for k, s in enumerate(timing_sets):
-            ok, why, _, _ = compare(flatten(model(*s)), [t.to(device) for t in timed.get(k, [])], tol)
+            want = flatten(model(*s))
+            want_sk.append(sketch(want))
+            ok, why, _, _ = compare(want, [t.to(device) for t in timed.get(k, [])], tol)
             if not ok:
                 res.update(stage="timed_outputs",
                            correctness=f"output during timing, input set {k}: {why} (outputs must not be cached)")
                 return res
+        got_sk = torch.load(os.path.join(out_dir, "timed_sketches.pt"), weights_only=True)
+        if len(got_sk) != TIMED_RUNS:
+            res.update(stage="timed_outputs", correctness=f"{len(got_sk)} timed outputs saved, expected {TIMED_RUNS}")
+            return res
+        for j, got in enumerate(got_sk):
+            why = sketch_mismatch(want_sk[(WARMUP + j) % len(timing_sets)], got, tol)
+            if why:
+                res.update(stage="timed_outputs",
+                           correctness=f"timed run {j + 1} of {TIMED_RUNS}: {why} (every run must do the full computation)")
+                return res
     res.update(correct=True, max_abs_error=worst,
-               correctness=(f"{CORRECT_TRIALS}/{CORRECT_TRIALS} trials and {TIMING_SETS} timed outputs within "
-                            f"atol=rtol={tol}, relative L2 error {worst_rel:.1e}"))
+               correctness=(f"{CORRECT_TRIALS}/{CORRECT_TRIALS} trials, {TIMING_SETS} timed outputs and sketches of all "
+                            f"{TIMED_RUNS} timed runs within atol=rtol={tol}, relative L2 error {worst_rel:.1e}"))
     try:
         eager_t = time_fn(model, timing_sets)
         compile_t = time_fn(torch.compile(model), timing_sets)
@@ -343,12 +398,23 @@ def child_main(step, args):
         json.dump(r, f)
 
 
+def _die_with_parent():
+    # A SIGKILL to `kgym grade` (an RL harness timeout) runs no cleanup, so the step would keep
+    # the GPU after the lock is released. PR_SET_PDEATHSIG (1) has Linux kill the step instead.
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6", use_errno=True).prctl(1, signal.SIGKILL)
+    except OSError:
+        pass
+
+
 def run_step(step, args, out_json):
     """Run one grading step in its own process group, and kill that group when it ends.
 
     A process the step moves to a new session (setsid) escapes the kill; README covers this."""
     p = subprocess.Popen([sys.executable, os.path.abspath(__file__), "_" + step, *args, out_json],
-                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True,
+                         preexec_fn=_die_with_parent)
     try:
         log, _ = p.communicate(timeout=STEP_TIMEOUT_S)
     except subprocess.TimeoutExpired:
@@ -449,8 +515,15 @@ def cmd_grade(a):
     sol = a.solution or os.path.join(WORK, a.task, "solution.py")
     if not os.path.isfile(sol):
         sys.exit(f"no solution at {sol} (run: kgym start {a.task})")
+    # SIGTERM and SIGHUP exit through run_step's cleanup, which kills the step's process group.
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda n, _f: sys.exit(128 + n))
     # One grade at a time per box: two grades timing at once on one GPU skew each other.
-    with open(LOCK, "w") as lock:
+    with open(LOCK, "a") as lock:
+        try:
+            os.chmod(LOCK, 0o666)
+        except PermissionError:
+            pass
         fcntl.flock(lock, fcntl.LOCK_EX)
         res, log = grade(a.task, sol)
     if res.get("stage") != "done" and log.strip():

@@ -39,7 +39,7 @@ without it the task runs in fp32.
 ## How grading works
 
 A grade runs in three processes, so the solution never shares a process with the reference
-answers or the code that scores it:
+answers or the code that scores it (it does share one with the code that times it, below):
 
 1. **Setup** (reference only): random inputs from a fresh seed, and the reference weights.
 2. **Solution** (solution only): builds `ModelNew`, loads the reference weights into it (by
@@ -57,8 +57,9 @@ answers or the code that scores it:
 **Timing:** eager reference, `torch.compile` of the reference, and the solution, each with 10
 warmup runs and 100 timed runs. Before every run the inputs are refilled in place from 4
 different input sets, and a 256 MiB write clears the L2 cache, as KernelBench's `timing.py`
-does. The solution's last output for each input set is checked too, so a kernel that caches
-its answer, or skips work after the first calls, fails. Each run is timed on the host clock
+does. The solution's last full output for each input set is checked, and so is a small random
+projection (a sketch) of its output on every one of the 100 timed runs, taken after the clock
+stops. A kernel that caches its answer by input address, or skips work on some calls, fails. Each run is timed on the host clock
 around a full device synchronize, which also counts work hidden on another CUDA stream; the
 GPU-event time is shown next to it.
 
@@ -73,9 +74,11 @@ runs at a time per box; a second waits for the first.
 
 ## Using it as a reward function
 
-The checks above stop the common shortcuts: cached outputs, constant outputs, work on a side
-stream, and reading the reference answer. They do not make the grader safe against an agent set
-on cheating. The solution's own timing is measured inside the solution's process, which its code
+The checks above stop the common shortcuts: outputs cached by address or call count, constant
+outputs, work on a side stream, and reading the reference answer. They do not make the grader
+safe against an agent set on cheating. The timed runs repeat 4 input sets, which the solution's
+process has loaded, so a kernel that recognizes an input by its contents and returns an answer
+it computed earlier still passes. The solution's own timing is measured inside the solution's process, which its code
 controls; a process the solution starts in a new session (`setsid`) outlives its step and
 could slow the baselines or rewrite files; and `results.jsonl` is a file the agent can write.
 A grade where `torch.compile` of the reference fails ends at stage `baseline` with reward 0
@@ -85,7 +88,7 @@ review any result with the 10x warning.
 
 ## Reading the numbers
 
-- The same file graded twice gave rewards of 1.28 and 1.37 on an RTX 4090. Grade a small win
+- The same file gave a reward of 1.28 on one rented RTX 4090 and 1.37 on another. Grade a small win
   several times before trusting it.
 - The host-clock time includes 8 to 15 microseconds (in our runs) of launch and synchronize overhead on
   every run, so speedups on very short kernels are understated.
@@ -96,3 +99,5 @@ review any result with the 10x warning.
 - Some KernelBench problems do not fit a 24 GB card: level 1 `19_ReLU` makes a 6 GiB input and
   ran out of memory on an RTX 4090. Shrink the shapes in `get_inputs()` first.
 - If `kgym` is missing after boot, read `/var/log/portal/provisioning.log`.
+- Provisioning runs once per new container. It refreshes `kgym.py`, `PROMPT.md` and this
+  README on a reused `/workspace`, but never the tasks or examples, which you may have edited.
